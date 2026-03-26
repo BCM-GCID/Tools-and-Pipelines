@@ -1,0 +1,60 @@
+# =============================================================================
+# Simple Snakemake Pipeline Configuration
+# Hybrid capture virome sequencing: Decompress reads and run EsViritu
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Required inputs
+# -----------------------------------------------------------------------------
+# Pool identifier - combined with Sample_ID to create unique_id, and used to make output dirs
+pool_id: "pXXXX"
+
+# Path to sample sheet (TSV with columns: Sample_ID, forward_read, reverse_read, read_compression, category)
+sample_sheet: "/data/projects/ssimar/projects/VirMap_EsViritu_comparison/RSV/pXXXX/pXXXX_sample_sheet.tsv"
+
+# Path to EsViritu database directory
+esviritu_db: "/data/projects/ssimar/db/RSV_NCBI_DB2"
+# esviritu_db: "/biolib/prod/db/esviritu_DBs/v3.2.4"
+# esviritu_db: "/data/projects/ssimar/db/NoV_NCBI"
+
+# Path to vector sequences for read removal
+vector_fasta: "/data/projects/ssimar/db/vector_filter_combined/HIV_adeno_vectorseqs.fna"
+
+# Path to human host filter sequences
+host_fasta: "/biolib/prod/db/chm13v2phix/chm13v2phix.fa"
+
+
+# -----------------------------------------------------------------------------
+# Output directories
+# -----------------------------------------------------------------------------
+# Root output directory - TEMP_ROOT and ESVIRITU_ROOT are derived from this- this needs to be the path + folder name of desired output directory
+output_root: "/data/projects/ssimar/projects/VirMap_EsViritu_comparison/RSV/pXXXX/EsViritu_results"
+
+# -----------------------------------------------------------------------------
+# Resource allocation
+# -----------------------------------------------------------------------------
+# Threads for decompression (pigz/lbzip2)
+decompress_threads: 8
+
+# Threads for fastp quality filtering
+fastp_threads: 16
+
+# Threads for vector read removal
+vrr_threads: 4
+
+# Threads for host removal
+host_threads: 8
+
+# Threads for EsViritu
+esviritu_threads: 8
+
+# Memory allocation (in MB)
+decompress_mem_mb: 8000
+fastp_mem_mb: 16000
+vrr_mem_mb: 4000
+host_mem_mb: 8000
+esviritu_mem_mb: 16000
+
+# toggle downsamppling
+run_downsample: true  # or false
+max_reads: 3000000

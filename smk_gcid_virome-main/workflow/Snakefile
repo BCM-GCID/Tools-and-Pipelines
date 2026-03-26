@@ -1,0 +1,563 @@
+"""
+Snakemake pipeline for hybrid capture virome sequencing analysis.
+Decompresses reads and runs EsViritu for viral detection. 
+
+Version: 0.1.1
+"""
+
+__version__ = "0.1.1"
+
+import os
+import sys
+from pathlib import Path
+
+import pandas as pd
+from snakemake.utils import min_version
+
+min_version("8.0")
+
+shell.prefix("set -eo pipefail; ")
+
+
+# =============================================================================
+# Configuration
+# =============================================================================
+configfile: "config/config.yaml"
+
+
+# -----------------------------------------------------------------------------
+# Global options from config
+# -----------------------------------------------------------------------------
+POOL_ID = config["pool_id"]
+SAMPLE_SHEET = config["sample_sheet"]
+ESVIRITU_DB = config["esviritu_db"]
+VECTOR_FASTA = config.get("vector_fasta", "/data/projects/ssimar/db/vector_filter_combined/HIV_adeno_vectorseqs.fna")
+HOST_FASTA = config.get("host_fasta", "/biolib/prod/db/chm13v2phix/chm13v2phix.fa")
+
+OUTPUT_ROOT = Path(config.get("output_root", "results"))
+TEMP_ROOT = OUTPUT_ROOT / "temp"
+ESVIRITU_ROOT = OUTPUT_ROOT / "esviritu"
+VIRUS_READS_ROOT = OUTPUT_ROOT / "virus_reads"
+
+DECOMPRESS_THREADS = config.get("decompress_threads", 4)
+FASTP_THREADS = config.get("fastp_threads", 8)
+VRR_THREADS = config.get("vrr_threads", 4)
+HOST_THREADS = config.get("host_threads", 8)
+ESVIRITU_THREADS = config.get("esviritu_threads", 4)
+
+DECOMPRESS_MEM_MB = config.get("decompress_mem_mb", 8000)
+FASTP_MEM_MB = config.get("fastp_mem_mb", 16000)
+VRR_MEM_MB = config.get("vrr_mem_mb", 8000)
+HOST_MEM_MB = config.get("host_mem_mb", 8000)
+ESVIRITU_MEM_MB = config.get("esviritu_mem_mb", 8000)
+
+# Downsampling parameters
+RUN_DOWNSAMPLE = config.get("run_downsample", False)
+MAX_READS = config.get("max_reads", 5000000)
+
+
+# =============================================================================
+# Sample sheet parsing
+# =============================================================================
+def load_sample_sheet(path):
+    """Load and validate sample sheet, returning a DataFrame."""
+    df = pd.read_csv(path, sep="\t", dtype=str)
+    required_cols = ["Sample_ID", "forward_read", "reverse_read", "read_compression", "category"]
+    missing = set(required_cols) - set(df.columns)
+    if missing:
+        sys.exit(f"[ERROR] Sample sheet missing required columns: {missing}")
+    
+    # Because I'm lazy-- instead of changing all the unique id info, just copy sample_id to unique_id in the df (I don't need pool IDs for my data, at least right now)
+    df["unique_id"] = df["Sample_ID"]
+    return df
+
+
+SAMPLES = load_sample_sheet(SAMPLE_SHEET)
+
+# Build lookup dictionaries for easy access in rules
+SAMPLE_INFO = SAMPLES.set_index("unique_id").to_dict(orient="index")
+UNIQUE_IDS = SAMPLES["unique_id"].tolist()
+CATEGORIES = SAMPLES["category"].unique().tolist()
+
+sys.stderr.write(f"[INFO] Loaded {len(UNIQUE_IDS)} samples from {SAMPLE_SHEET}\n")
+
+
+# =============================================================================
+# Helper functions
+# =============================================================================
+def get_sample_attr(wildcards, attr):
+    """Get attribute for a sample by unique_id."""
+    return SAMPLE_INFO[wildcards.unique_id][attr]
+
+
+def get_compression_type(wildcards):
+    """Return compression type for a sample."""
+    return get_sample_attr(wildcards, "read_compression")
+
+
+def get_r1_input(wildcards):
+    """Get forward read path for a sample."""
+    return get_sample_attr(wildcards, "forward_read")
+
+
+def get_r2_input(wildcards):
+    """Get reverse read path for a sample."""
+    return get_sample_attr(wildcards, "reverse_read")
+
+
+def get_category(wildcards):
+    """Get category for a sample."""
+    return get_sample_attr(wildcards, "category")
+
+def get_esviritu_input_r1(wildcards):
+    """Get R1 input for EsViritu - downsampled or host-removed depending on config."""
+    if RUN_DOWNSAMPLE:
+        return str(TEMP_ROOT / wildcards.category / "06_downsampled" / f"{wildcards.unique_id}.R1.fastq")
+    else:
+        return str(TEMP_ROOT / wildcards.category / "05_host_removed" / f"{wildcards.unique_id}.R1.fastq")
+
+
+def get_esviritu_input_r2(wildcards):
+    """Get R2 input for EsViritu - downsampled or host-removed depending on config."""
+    if RUN_DOWNSAMPLE:
+        return str(TEMP_ROOT / wildcards.category / "06_downsampled" / f"{wildcards.unique_id}.R2.fastq")
+    else:
+        return str(TEMP_ROOT / wildcards.category / "05_host_removed" / f"{wildcards.unique_id}.R2.fastq")
+
+def get_esviritu_outputs_for_category(wildcards):
+    """Get all EsViritu info.tsv outputs for a given category."""
+    category_samples = SAMPLES[SAMPLES["category"] == wildcards.category]["unique_id"].tolist()
+    return expand(
+        str(ESVIRITU_ROOT / wildcards.category / f"esviritu_{POOL_ID}" / "{unique_id}.detected_virus.info.tsv"),
+        unique_id=category_samples,
+    )
+
+# =============================================================================
+# Target rules
+# =============================================================================
+rule all:
+    input:
+        # EsViritu outputs
+        expand(
+            str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / "{unique_id}.detected_virus.info.tsv"),
+            zip,
+            unique_id=UNIQUE_IDS,
+            category=SAMPLES["category"].tolist(),
+        ),
+        # EsViritu summary per category
+        expand(
+            str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / f"esviritu_{POOL_ID}.detected_virus.info.tsv"),
+            category=CATEGORIES,
+        ),
+
+# =============================================================================
+# Local rules (not submitted to cluster)
+# =============================================================================
+localrules:
+    all,
+    summarize_esviritu,
+
+# =============================================================================
+# Wildcard constraints
+# =============================================================================
+wildcard_constraints:
+    unique_id="|".join(UNIQUE_IDS),
+    category="sample|control",
+
+
+# =============================================================================
+# Module: Preprocessing - Decompression
+# =============================================================================
+rule decompress_reads:
+    """Decompress forward and reverse reads to temporary directory."""
+    input:
+        r1=get_r1_input,
+        r2=get_r2_input,
+    output:
+        r1=temp(str(TEMP_ROOT / "{category}" / "01_decompress" / "{unique_id}.R1.fastq")),
+        r2=temp(str(TEMP_ROOT / "{category}" / "01_decompress" / "{unique_id}.R2.fastq")),
+    log:
+        str(OUTPUT_ROOT / "logs" / "01_decompress" / "{category}" / "{unique_id}.log"),
+    conda:
+        "envs/preprocess.yaml"
+    threads: DECOMPRESS_THREADS
+    resources:
+        mem_mb=DECOMPRESS_MEM_MB,
+        partition="cmmr",
+    params:
+        compression=get_compression_type,
+    shell:
+        """
+        (
+            echo "[$(date)] Decompressing R1: {input.r1}"
+            if [ "{params.compression}" == "gz" ]; then
+                pigz -dc -p {threads} < {input.r1} > {output.r1}
+            elif [ "{params.compression}" == "bz2" ]; then
+                pbzip2 -d -c -p{threads} < {input.r1} > {output.r1}
+            else
+                echo "ERROR: Unknown compression type: {params.compression}" >&2
+                exit 1
+            fi
+            
+            echo "[$(date)] Decompressing R2: {input.r2}"
+            if [ "{params.compression}" == "gz" ]; then
+                pigz -dc -p {threads} < {input.r2} > {output.r2}
+            elif [ "{params.compression}" == "bz2" ]; then
+                pbzip2 -d -c -p{threads} < {input.r2} > {output.r2}
+            else
+                echo "ERROR: Unknown compression type: {params.compression}" >&2
+                exit 1
+            fi
+            
+            echo "[$(date)] Done"
+        ) &> {log}
+        """
+
+
+# =============================================================================
+# Module: Preprocessing - Quality Filtering (fastp)
+# =============================================================================
+rule fastp_qc:
+    """Quality filter reads using fastp."""
+    input:
+        r1=str(TEMP_ROOT / "{category}" / "01_decompress" / "{unique_id}.R1.fastq"),
+        r2=str(TEMP_ROOT / "{category}" / "01_decompress" / "{unique_id}.R2.fastq"),
+    output:
+        r1=temp(str(TEMP_ROOT / "{category}" / "02_fastp" / "{unique_id}.R1.fastq")),
+        r2=temp(str(TEMP_ROOT / "{category}" / "02_fastp" / "{unique_id}.R2.fastq")),
+        unpaired_r1=str(OUTPUT_ROOT / "qc" / "fastp" / "{category}" /  "{unique_id}_unpaired.R1.fastq"),
+        unpaired_r2=str(OUTPUT_ROOT / "qc" / "fastp" / "{category}" /  "{unique_id}_unpaired.R2.fastq"),
+        html=str(OUTPUT_ROOT / "qc" / "fastp" / "{category}" / "{unique_id}.fastp.html"),
+        json=str(OUTPUT_ROOT / "qc" / "fastp" / "{category}" / "{unique_id}.fastp.json"),
+    log:
+        str(OUTPUT_ROOT / "logs" / "02_fastp" / "{category}" / "{unique_id}.log"),
+    conda:
+        "envs/preprocess.yaml"
+    threads: FASTP_THREADS
+    resources:
+        mem_mb=FASTP_MEM_MB,
+        partition="cmmr",
+    shell:
+        """
+        (
+            echo "[$(date)] Running fastp for {wildcards.unique_id}"
+            
+            fastp \
+                --in1 {input.r1} \
+                --in2 {input.r2} \
+                --out1 {output.r1} \
+                --out2 {output.r2} \
+                --unpaired1 {output.unpaired_r1} \
+                --unpaired2 {output.unpaired_r2} \
+                --html {output.html} \
+                --json {output.json} \
+                --thread {threads}
+            
+            echo "[$(date)] Done"
+        ) &> {log}
+        """
+
+
+# =============================================================================
+# Module: Preprocessing - Deduplication (fastp)
+# =============================================================================
+rule fastp_dedup:
+    """Remove PCR duplicates using fastp."""
+    input:
+        r1=str(TEMP_ROOT / "{category}" / "02_fastp" / "{unique_id}.R1.fastq"),
+        r2=str(TEMP_ROOT / "{category}" / "02_fastp" / "{unique_id}.R2.fastq"),
+    output:
+        r1=temp(str(TEMP_ROOT / "{category}" / "03_dedup" / "{unique_id}.R1.fastq")),
+        r2=temp(str(TEMP_ROOT / "{category}" / "03_dedup" / "{unique_id}.R2.fastq")),
+        unpaired_r1=str(OUTPUT_ROOT / "qc" / "fastp_dedup" / "{category}" / "{unique_id}_dedup.unpaired.R1.fastq"),
+        unpaired_r2=str(OUTPUT_ROOT / "qc" / "fastp_dedup" / "{category}" / "{unique_id}_dedup.unpaired.R2.fastq"),
+        html=str(OUTPUT_ROOT / "qc" / "fastp_dedup" / "{category}" / "{unique_id}.dedup.html"),
+        json=str(OUTPUT_ROOT / "qc" / "fastp_dedup" / "{category}" / "{unique_id}.dedup.json"),
+    log:
+        str(OUTPUT_ROOT / "logs" / "03_dedup" / "{category}" / "{unique_id}.log"),
+    conda:
+        "envs/preprocess.yaml"
+    threads: FASTP_THREADS
+    resources:
+        mem_mb=FASTP_MEM_MB,
+        partition="cmmr",
+    shell:
+        """
+        (
+            echo "[$(date)] Running fastp deduplication for {wildcards.unique_id}"
+            
+            fastp \
+                --dedup \
+                --disable_trim_poly_g \
+                --disable_adapter_trimming \
+                --disable_quality_filtering \
+                --disable_length_filtering \
+                --in1 {input.r1} \
+                --in2 {input.r2} \
+                --unpaired1 {output.unpaired_r1} \
+                --unpaired2 {output.unpaired_r2} \
+                --out1 {output.r1} \
+                --out2 {output.r2} \
+                --html {output.html} \
+                --json {output.json} \
+                --report_title {wildcards.unique_id} \
+                --thread {threads}
+            
+            echo "[$(date)] Done"
+        ) &> {log}
+        """
+
+# =============================================================================
+# Module: Preprocessing - Vector Read Removal
+# =============================================================================
+rule vector_read_removal:
+    """Remove reads aligning to vector sequences using vrr."""
+    input:
+        r1=str(TEMP_ROOT / "{category}" / "03_dedup" / "{unique_id}.R1.fastq"),
+        r2=str(TEMP_ROOT / "{category}" / "03_dedup" / "{unique_id}.R2.fastq"),
+        ref=VECTOR_FASTA,
+    output:
+        r1=temp(str(TEMP_ROOT / "{category}" / "04_vrr" / "{unique_id}.R1.fastq")),
+        r2=temp(str(TEMP_ROOT / "{category}" / "04_vrr" / "{unique_id}.R2.fastq")),
+        csv=str(OUTPUT_ROOT / "qc" / "vector_removed" / "{category}" / "{unique_id}_primary_alignments.csv"),
+    log:
+        str(OUTPUT_ROOT / "logs" / "04_vrr" / "{category}" / "{unique_id}.log"),
+    conda:
+        "envs/preprocess.yaml"
+    threads: VRR_THREADS
+    resources:
+        mem_mb=VRR_MEM_MB,
+        partition="cmmr",
+    params:
+        out_prefix=lambda wc: str(TEMP_ROOT / wc.category / "04_vrr" / wc.unique_id),
+        csv_dir=lambda wc: str(OUTPUT_ROOT / "qc" / "vector_removed" / wc.category),
+    shell:
+        """
+        (
+            echo "[$(date)] Running vector read removal for {wildcards.unique_id}"
+            
+            #make output for CSV
+            mkdir -p {params.csv_dir}
+
+            vrr \
+                -1 {input.r1} \
+                -2 {input.r2} \
+                -r {input.ref} \
+                -o {params.out_prefix} \
+                -t {threads} \
+                --nm-threshold 4
+            
+            # vrr outputs as <prefix>_R1.fastq and <prefix>_R2.fastq
+            # Rename to match expected output pattern (R1/R2 use dot, vrr uses underscore)
+            mv {params.out_prefix}_R1.fastq {output.r1}
+            mv {params.out_prefix}_R2.fastq {output.r2}
+            mv {params.out_prefix}_primary_alignments.csv {output.csv}
+            
+            echo "[$(date)] Done"
+        ) &> {log}
+        """
+
+# =============================================================================
+# Module: Preprocessing - Human Host Removal
+# =============================================================================
+rule host_removal:
+    """Remove host reads using minimap2"""
+    input:
+        r1=(str(TEMP_ROOT / "{category}" / "04_vrr" / "{unique_id}.R1.fastq")),
+        r2=(str(TEMP_ROOT / "{category}" / "04_vrr" / "{unique_id}.R2.fastq")),
+        ref=HOST_FASTA,
+    output:
+        r1=temp(str(TEMP_ROOT / "{category}" / "05_host_removed" / "{unique_id}.R1.fastq")),
+        r2=temp(str(TEMP_ROOT / "{category}" / "05_host_removed" / "{unique_id}.R2.fastq")),
+        bam=temp(str(TEMP_ROOT / "{category}" / "05_host_removed" / "{unique_id}.host.bam")),
+        csv=str(OUTPUT_ROOT / "qc" / "host_removed" / "{category}" / "{unique_id}_primary_alignments.csv"),
+    log:
+        str(OUTPUT_ROOT / "logs" / "05_host_removed" / "{category}" / "{unique_id}.log"),
+    conda:
+        "envs/preprocess.yaml"
+    threads: HOST_THREADS
+    resources:
+        mem_mb=HOST_MEM_MB,
+        partition="cmmr",
+    shell:
+        """
+        (
+            echo "[$(date)] Running host read removal for {wildcards.unique_id}"
+            
+            minimap2 -t {threads} -ax sr -K 500M {input.ref} \
+                {input.r1} \
+                {input.r2} \
+                2>> {log} | \
+            samtools view -bS - | \
+            samtools sort -n -o {output.bam} -
+            
+            # Extract unmapped reads (flag 12 = both reads unmapped)
+            samtools fastq -f 12 \
+                -1 {output.r1} \
+                -2 {output.r2} \
+                {output.bam}
+            
+            # Generate alignment stats CSV
+            echo "read_name,flag,ref_name,pos,mapq,cigar" > {output.csv}
+            samtools view {output.bam} | \
+                awk '{{print $1","$2","$3","$4","$5","$6}}' >> {output.csv}
+            
+            echo "[$(date)] Done"
+        ) &> {log}
+        """
+
+# =============================================================================
+# Module: Preprocessing - Downsampling (Optional)
+# =============================================================================
+rule downsample_reads:
+    """Downsample reads to a maximum number for computational efficiency."""
+    input:
+        r1=str(TEMP_ROOT / "{category}" / "05_host_removed" / "{unique_id}.R1.fastq"),
+        r2=str(TEMP_ROOT / "{category}" / "05_host_removed" / "{unique_id}.R2.fastq"),
+    output:
+        r1=temp(str(TEMP_ROOT / "{category}" / "06_downsampled" / "{unique_id}.R1.fastq")),
+        r2=temp(str(TEMP_ROOT / "{category}" / "06_downsampled" / "{unique_id}.R2.fastq")),
+    log:
+        str(OUTPUT_ROOT / "logs" / "06_downsample" / "{category}" / "{unique_id}.log"),
+    conda:
+        "envs/preprocess.yaml"
+    threads: 1
+    resources:
+        mem_mb=4000,
+    params:
+        max_reads=MAX_READS,
+    shell:
+        """
+        (
+            echo "[$(date)] Checking read count for {wildcards.unique_id}"
+            
+            # Count reads in R1
+            NUM_READS=$(cat {input.r1} | wc -l)
+            NUM_READS=$((NUM_READS / 4))
+            
+            echo "[$(date)] Sample has $NUM_READS read pairs"
+            
+            if [ $NUM_READS -gt {params.max_reads} ]; then
+                echo "[$(date)] Downsampling to {params.max_reads} read pairs"
+                
+                seqtk sample -s100 {input.r1} {params.max_reads} > {output.r1}
+                seqtk sample -s100 {input.r2} {params.max_reads} > {output.r2}
+            else
+                echo "[$(date)] No downsampling needed, copying files"
+                cp {input.r1} {output.r1}
+                cp {input.r2} {output.r2}
+            fi
+            
+            echo "[$(date)] Done"
+        ) &> {log}
+        """
+
+# =============================================================================
+# Module: Virome Analysis - EsViritu
+# =============================================================================
+rule esviritu:
+    """Run EsViritu for viral detection and profiling."""
+    input:
+        r1=get_esviritu_input_r1,  # Changed from hardcoded path
+        r2=get_esviritu_input_r2,  # Changed from hardcoded path
+    output:
+        info=str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / "{unique_id}.detected_virus.info.tsv"),
+        assembly=str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / "{unique_id}.detected_virus.assembly_summary.tsv"),
+        tax_profile=str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / "{unique_id}.tax_profile.tsv"),
+        coverage=str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / "{unique_id}.virus_coverage_windows.tsv"),
+        contigs=str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / "{unique_id}_final_consensus.fasta")
+    log:
+        str(OUTPUT_ROOT / "logs" / "esviritu" / "{category}" / "{unique_id}.log"),
+    conda:
+        "envs/esviritu.yaml"
+    threads: ESVIRITU_THREADS
+    resources:
+        mem_mb=ESVIRITU_MEM_MB,
+        partition="cmmr",
+    params:
+        db=ESVIRITU_DB,
+        out_dir=lambda wc: str(ESVIRITU_ROOT / wc.category / f"esviritu_{POOL_ID}"),
+        sample_name=lambda wc: wc.unique_id,
+    shell:
+        """
+        (
+        # Install dataui if not present (only runs once per env)
+        if ! Rscript -e 'library(dataui)' 2>/dev/null; then
+            Rscript -e 'install.packages("remotes", repos="https://cloud.r-project.org")'
+            Rscript -e 'remotes::install_github("timelyportfolio/dataui")'
+        fi
+            echo "[$(date)] Running EsViritu for {wildcards.unique_id}"
+            
+            EsViritu \
+                -r {input.r1} {input.r2} \
+                -s {params.sample_name} \
+                -o {params.out_dir} \
+                --db {params.db} \
+                -q F \
+                --keep F \
+                -t {threads}
+            
+            echo "[$(date)] Checking for expected output files..."
+            
+            # Create dummy output files if EsViritu didn't produce them
+            # (e.g., negative controls or samples with no viral hits)
+            if [ ! -f "{output.info}" ]; then
+                echo "[$(date)] Creating empty file: {output.info}"
+                touch "{output.info}"
+            fi
+            if [ ! -f "{output.assembly}" ]; then
+                echo "[$(date)] Creating empty file: {output.assembly}"
+                touch "{output.assembly}"
+            fi
+            if [ ! -f "{output.tax_profile}" ]; then
+                echo "[$(date)] Creating empty file: {output.tax_profile}"
+                touch "{output.tax_profile}"
+            fi
+            if [ ! -f "{output.coverage}" ]; then
+                echo "[$(date)] Creating empty file: {output.coverage}"
+                touch "{output.coverage}"
+            fi
+            
+            echo "[$(date)] Done"
+        ) &> {log}
+        """
+
+# =============================================================================
+# Module: Virome Analysis - EsViritu Summary
+# =============================================================================
+rule summarize_esviritu:
+    """Summarize all EsViritu runs for a category."""
+    input:
+        get_esviritu_outputs_for_category,
+    output:
+        info=str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / f"esviritu_{POOL_ID}.detected_virus.info.tsv"),
+        assembly=str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / f"esviritu_{POOL_ID}.detected_virus.assembly_summary.tsv"),
+        tax=str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / f"esviritu_{POOL_ID}.tax_profile.tsv"),
+        html=str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / f"esviritu_{POOL_ID}_EsViritu_project_reactable.html"),
+        cov=str(ESVIRITU_ROOT / "{category}" / f"esviritu_{POOL_ID}" / f"esviritu_{POOL_ID}.virus_coverage_windows.tsv"),
+    log:
+        str(OUTPUT_ROOT / "logs" / "esviritu_summary" / "{category}.log"),
+    conda:
+        "envs/esviritu.yaml"
+    params:
+        esv_dir=lambda wc: str(ESVIRITU_ROOT / wc.category / f"esviritu_{POOL_ID}"),
+        basename=f"esviritu_{POOL_ID}",
+    shell:
+        """
+        (
+            echo "[$(date)] Summarizing EsViritu runs for {wildcards.category}"
+            
+            # Run summarize_esv_runs (outputs to current working directory)
+            summarize_esv_runs --outdir {params.esv_dir} {params.esv_dir} || true
+            
+            # create empty files if not made by summarize_esv_runs
+            for suffix in .detected_virus.info.tsv .detected_virus.assembly_summary.tsv .tax_profile.tsv _EsViritu_project_reactable.html .virus_coverage_windows.tsv; do
+                outf="{params.esv_dir}/{params.basename}${{suffix}}"
+                if [ ! -f "$outf" ]; then
+                    echo "[$(date)] Summary files not available"
+                fi
+            done
+            
+            echo "[$(date)] Done"
+        ) &> {log}
+        """
